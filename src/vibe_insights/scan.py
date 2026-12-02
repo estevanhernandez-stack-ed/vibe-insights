@@ -170,9 +170,10 @@ def build_records(sources: list[dict], machine: str, private_repos=()) -> dict:
     fold into records by session id. Subagent events carry the parent
     sessionId, so their burn folds into the parent automatically.
 
-    Each source's `private` flag sets the initial wall. When private_repos is
-    provided, records are then reclassified by repo name: a session whose repo
-    matches a private_repos entry is private (local-only); all others personal."""
+    Each source's `private` flag sets the wall: a record from a private source
+    is private (local-only) whatever private_repos says. private_repos can only
+    add privacy: a record from a non-private source whose repo matches an entry
+    becomes private too. It never makes a record personal."""
     records: dict = {}
     for src in sources:
         private = bool(src.get("private", False))
@@ -183,8 +184,9 @@ def build_records(sources: list[dict], machine: str, private_repos=()) -> dict:
                              walled=private, default_sid=f.stem)
     if private_repos:
         for rec in records.values():
-            rec.walled = is_private_repo(rec.repo, private_repos)
-            rec.account = "private" if rec.walled else "personal"
+            if not rec.walled and is_private_repo(rec.repo, private_repos):
+                rec.walled = True
+                rec.account = "private"
     return records
 
 
