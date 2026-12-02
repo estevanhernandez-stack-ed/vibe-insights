@@ -9,7 +9,7 @@
 
 # Generated session indexes (regenerated each run)
 index.json
-# WORK SHARD — employer (Marcus) data. Never tracked, never synced.
+# WORK SHARD — local-only data from a work source. Never tracked, never synced.
 index.work.local.json
 
 # Generated reports

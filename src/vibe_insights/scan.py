@@ -15,12 +15,19 @@ except ImportError:
 from .records import SessionRecord
 
 
+def _source_dir(path) -> Path:
+    """A configured source path as the directory to scan, with `~` expanded.
+    Configs and the docs write sources as `~/.claude-work`; without this the
+    path is read relative to the current directory and nothing is scanned."""
+    return Path(os.path.expanduser(str(path)))
+
+
 def locate_session_files(source_paths: list) -> dict:
     """Map session_id (top-level transcript stem) -> Path, across sources.
     Subagent transcripts (under a subagents/ dir) are excluded."""
     out: dict = {}
     for hp in source_paths:
-        for f in discover_under(Path(hp)):
+        for f in discover_under(_source_dir(hp)):
             if f.parent.name == "subagents":
                 continue
             out.setdefault(f.stem, f)
@@ -170,21 +177,23 @@ def build_records(sources: list[dict], machine: str, private_repos=()) -> dict:
     fold into records by session id. Subagent events carry the parent
     sessionId, so their burn folds into the parent automatically.
 
-    Each source's `private` flag sets the initial wall. When private_repos is
-    provided, records are then reclassified by repo name: a session whose repo
-    matches a private_repos entry is private (local-only); all others personal."""
+    Each source's `private` flag sets the wall: a record from a private source
+    is private (local-only) whatever private_repos says. private_repos can only
+    add privacy: a record from a non-private source whose repo matches an entry
+    becomes private too. It never makes a record personal."""
     records: dict = {}
     for src in sources:
         private = bool(src.get("private", False))
         account = "private" if private else "personal"
-        for f in discover_under(Path(src["path"])):
+        for f in discover_under(_source_dir(src["path"])):
             for ev in iter_raw_events(f):
                 ingest_event(records, ev, account=account, machine=machine,
                              walled=private, default_sid=f.stem)
     if private_repos:
         for rec in records.values():
-            rec.walled = is_private_repo(rec.repo, private_repos)
-            rec.account = "private" if rec.walled else "personal"
+            if not rec.walled and is_private_repo(rec.repo, private_repos):
+                rec.walled = True
+                rec.account = "private"
     return records
 
 

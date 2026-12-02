@@ -53,6 +53,73 @@ def test_private_repos_reclassify_by_repo(tmp_path):
     assert by_id["s_priv"].walled is True and by_id["s_priv"].account == "private"
 
 
+def _private_and_personal_sources(tmp_path):
+    """One private source and one personal source. Each holds a session in a
+    repo that is NOT on private_repos; the personal source also holds a
+    session in the listed repo `side-gig`."""
+    _write_session(tmp_path, ".claude-work", "projA", "w_unlisted",
+                   [_assistant("w_unlisted", "2026-05-20T10:00:00Z", 50, 5, "C:/work/client-app")])
+    _write_session(tmp_path, ".claude-personal", "projB", "p_unlisted",
+                   [_assistant("p_unlisted", "2026-05-21T10:00:00Z", 80, 8, "C:/me/my-hub")])
+    _write_session(tmp_path, ".claude-personal", "projC", "p_listed",
+                   [_assistant("p_listed", "2026-05-22T10:00:00Z", 20, 2, "C:/me/side-gig")])
+    return [
+        {"path": str(tmp_path / ".claude-work"), "private": True},
+        {"path": str(tmp_path / ".claude-personal"), "private": False},
+    ]
+
+
+def test_private_source_stays_private_when_private_repos_is_set(tmp_path):
+    # Review X5-1b: a non-empty private_repos used to reclassify every record
+    # by repo name alone, dropping the source wall.
+    sources = _private_and_personal_sources(tmp_path)
+    recs = scan.build_records(sources, machine="m", private_repos=["side-gig"])
+    by_id = {r.session_id: r for r in recs.values()}
+    # private source, repo not on the list: still private
+    assert by_id["w_unlisted"].walled is True
+    assert by_id["w_unlisted"].account == "private"
+    # personal source, repo not on the list: personal
+    assert by_id["p_unlisted"].walled is False
+    assert by_id["p_unlisted"].account == "personal"
+    # personal source, listed repo: the list adds privacy
+    assert by_id["p_listed"].walled is True
+    assert by_id["p_listed"].account == "private"
+
+
+def test_private_source_stays_private_whatever_the_source_order(tmp_path):
+    sources = list(reversed(_private_and_personal_sources(tmp_path)))
+    recs = scan.build_records(sources, machine="m", private_repos=["side-gig"])
+    by_id = {r.session_id: r for r in recs.values()}
+    assert by_id["w_unlisted"].walled is True and by_id["w_unlisted"].account == "private"
+    assert by_id["p_unlisted"].walled is False and by_id["p_unlisted"].account == "personal"
+
+
+def test_empty_private_repos_leaves_the_source_wall_alone(tmp_path):
+    sources = _private_and_personal_sources(tmp_path)
+    for empty in ((), [], None):
+        recs = scan.build_records(sources, machine="m", private_repos=empty)
+        by_id = {r.session_id: r for r in recs.values()}
+        assert by_id["w_unlisted"].walled is True and by_id["w_unlisted"].account == "private"
+        assert by_id["p_unlisted"].walled is False and by_id["p_unlisted"].account == "personal"
+        assert by_id["p_listed"].walled is False and by_id["p_listed"].account == "personal"
+
+
+def test_synced_index_holds_no_private_source_record_when_private_repos_is_set(tmp_path):
+    sources = _private_and_personal_sources(tmp_path)
+    recs = scan.build_records(sources, machine="m", private_repos=["side-gig"])
+    out = tmp_path / "data"
+    counts = scan.write_indexes(recs, out, "m")
+    synced_file = out / "synced" / "m" / "index.json"
+    synced = json.loads(synced_file.read_text(encoding="utf-8"))["sessions"]
+    private = json.loads((out / "index.private.local.json").read_text(encoding="utf-8"))["sessions"]
+    assert [s["session_id"] for s in synced] == ["p_unlisted"]
+    assert sorted(s["session_id"] for s in private) == ["p_listed", "w_unlisted"]
+    assert counts == {"personal": 1, "private": 2}
+    # nothing from the private source, by id or by repo, anywhere in the synced file
+    synced_text = synced_file.read_text(encoding="utf-8")
+    assert "w_unlisted" not in synced_text and "client-app" not in synced_text
+
+
 def test_default_source_is_personal(tmp_path):
     _write_session(tmp_path, ".claude", "proj", "s1",
                    [_assistant("s1", "2026-05-20T12:00:00Z", 10, 1, "C:/x/anything")])
@@ -123,3 +190,31 @@ def test_subagent_tokens_fold_into_parent(tmp_path):
     records = scan.build_records(sources, machine="m")
     assert len(records) == 1                       # subagent folds into parent, not a new session
     assert records["sess"].human_tokens == 110     # (80+8) + (20+2)
+
+
+# --- review X5-1: `~` in a configured source path is expanded for scanning ---
+
+def test_tilde_source_path_is_scanned_and_walled(temp_home):
+    # The documented config block. "~/.claude-work" used to be read as a
+    # relative path, so nothing under it was scanned and nothing was walled.
+    _write_session(temp_home, ".claude-work", "projA", "w1",
+                   [_assistant("w1", "2026-05-20T10:00:00Z", 50, 5, "C:/work/A")])
+    _write_session(temp_home, ".claude", "projB", "p1",
+                   [_assistant("p1", "2026-05-21T10:00:00Z", 80, 8, "C:/me/B")])
+    sources = [{"path": "~/.claude", "private": False},
+               {"path": "~/.claude-work", "private": True}]
+    recs = scan.build_records(sources, machine="m")
+    by_id = {r.session_id: r for r in recs.values()}
+    assert sorted(by_id) == ["p1", "w1"]
+    assert by_id["w1"].walled is True and by_id["w1"].account == "private"
+    assert by_id["p1"].walled is False and by_id["p1"].account == "personal"
+    counts = scan.write_indexes(recs, temp_home / "data", "m")
+    assert counts == {"personal": 1, "private": 1}
+    synced_text = (temp_home / "data" / "synced" / "m" / "index.json").read_text(encoding="utf-8")
+    assert "w1" not in synced_text
+
+
+def test_locate_session_files_expands_tilde(temp_home):
+    f = _write_session(temp_home, ".claude-work", "projA", "w1",
+                       [_assistant("w1", "2026-05-20T10:00:00Z", 50, 5, "C:/work/A")])
+    assert scan.locate_session_files(["~/.claude-work"]) == {"w1": f}
