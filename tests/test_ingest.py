@@ -10,7 +10,7 @@ def test_assistant_event_accumulates_tokens_tools_model():
     recs = _records()
     ev = {
         "type": "assistant", "sessionId": "s1", "timestamp": "2026-05-23T10:00:00Z",
-        "cwd": "C:\\Users\\estev\\Projects\\Sanduhr", "gitBranch": "main",
+        "cwd": "C:\\me\\Projects\\Sanduhr", "gitBranch": "main",
         "message": {
             "model": "claude-opus-4-7",
             "usage": {"input_tokens": 100, "output_tokens": 20,
