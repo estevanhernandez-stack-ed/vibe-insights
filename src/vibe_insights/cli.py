@@ -164,10 +164,24 @@ def main(argv=None) -> int:
         if not config_path.exists():
             print(f"No config at {config_path}. Run `vibe-insights --init` first.", file=sys.stderr)
             return 1
-        config_mod.set_private(config_path, repo=args.make_private,
-                               source=args.make_private_source)
-        target = args.make_private or args.make_private_source
-        print(f"Marked private: {target}. Re-run `vibe-insights` to apply.")
+        try:
+            written = config_mod.set_private(config_path, repo=args.make_private,
+                                             source=args.make_private_source)
+        except config_mod.SourceNotFound as e:
+            print(f"No configured source matches {e.source}. Nothing was changed.",
+                  file=sys.stderr)
+            print("Configured sources:", file=sys.stderr)
+            for path in e.configured:
+                print(f"  {path}", file=sys.stderr)
+            print("Pass one of those, or run `vibe-insights --init` first to pick "
+                  "up a new source folder.", file=sys.stderr)
+            return 1
+        if args.make_private:
+            print(f"Marked private: {args.make_private}. Re-run `vibe-insights` to apply.")
+        if args.make_private_source:
+            stored = config_mod.find_source(written["advanced"]["sources"],
+                                            args.make_private_source)
+            print(f"Marked private: {stored['path']}. Re-run `vibe-insights` to apply.")
         return 0
 
     if args.privacy:

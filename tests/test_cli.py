@@ -2,8 +2,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from vibe_insights import cli
 from vibe_insights import config as config_mod
+
+from tests.spellings import SPELLINGS, respell
 
 
 def _write_session(home, root, project, sid, lines):
@@ -316,3 +320,122 @@ def test_init_preserves_private_edit_across_reinit(tmp_path, monkeypatch):
     raw = json.loads(cfgpath.read_text(encoding="utf-8"))
     src = {s["path"]: s["private"] for s in raw["advanced"]["sources"]}
     assert src[str(tmp_path / ".claude-work")] is True
+
+
+# --- review X5-1: the source wall, however the path is typed -----------------
+
+def _session(sid, cwd):
+    return [{"type": "assistant", "sessionId": sid, "timestamp": "2026-05-23T12:00:00Z",
+             "cwd": cwd, "message": {"model": "m",
+             "usage": {"input_tokens": 5, "output_tokens": 1}}}]
+
+
+def _two_homes(home):
+    """A personal `.claude` and a work `.claude-work` under the temp home, one
+    session each."""
+    _write_session(home, ".claude", "p", "personal1", _session("personal1", "C:/me/my-hub"))
+    _write_session(home, ".claude-work", "w", "work1", _session("work1", "C:/work/client-app"))
+    return home / ".claude", home / ".claude-work"
+
+
+def _indexed_ids(data):
+    synced = json.loads((data / "synced" / "m" / "index.json").read_text(encoding="utf-8"))["sessions"]
+    priv_file = data / "index.private.local.json"
+    private = (json.loads(priv_file.read_text(encoding="utf-8"))["sessions"]
+               if priv_file.exists() else [])
+    return [s["session_id"] for s in synced], [s["session_id"] for s in private]
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_make_private_source_walls_the_source_however_it_is_typed(temp_home, capsys, spelling):
+    _personal, work = _two_homes(temp_home)
+    cfgpath = temp_home / "config.json"
+    assert cli.main(["--init", "--config", str(cfgpath)]) == 0
+    capsys.readouterr()
+    rc = cli.main(["--make-private-source", respell(work, temp_home, spelling),
+                   "--config", str(cfgpath)])
+    assert rc == 0
+    # the confirmation names the path as stored in the config
+    assert f"Marked private: {work}." in capsys.readouterr().out
+    raw = json.loads(cfgpath.read_text(encoding="utf-8"))
+    assert {s["path"]: s["private"] for s in raw["advanced"]["sources"]} == {
+        str(temp_home / ".claude"): False, str(work): True}
+    # and the next scan keeps that source out of the synced index
+    raw["machine"], raw["dataDir"] = "m", str(temp_home / "data")
+    cfgpath.write_text(json.dumps(raw), encoding="utf-8")
+    assert cli.main(["--config", str(cfgpath)]) == 0
+    assert _indexed_ids(temp_home / "data") == (["personal1"], ["work1"])
+
+
+def test_make_private_source_no_match_exits_nonzero_and_changes_nothing(temp_home, capsys):
+    _two_homes(temp_home)
+    cfgpath = temp_home / "config.json"
+    assert cli.main(["--init", "--config", str(cfgpath)]) == 0
+    before = cfgpath.read_bytes()
+    capsys.readouterr()
+    rc = cli.main(["--make-private-source", str(temp_home / ".claude-wrok"),
+                   "--config", str(cfgpath)])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert "Marked private" not in captured.out
+    assert "No configured source matches" in captured.err
+    assert ".claude-wrok" in captured.err
+    assert str(temp_home / ".claude-work") in captured.err   # lists what is configured
+    assert cfgpath.read_bytes() == before
+
+
+def test_make_private_repo_with_unmatched_source_changes_nothing(temp_home, capsys):
+    _two_homes(temp_home)
+    cfgpath = temp_home / "config.json"
+    assert cli.main(["--init", "--config", str(cfgpath)]) == 0
+    before = cfgpath.read_bytes()
+    rc = cli.main(["--make-private", "some-repo",
+                   "--make-private-source", str(temp_home / ".claude-wrok"),
+                   "--config", str(cfgpath)])
+    assert rc != 0
+    assert "Marked private" not in capsys.readouterr().out
+    assert cfgpath.read_bytes() == before
+
+
+def test_tilde_private_source_scans_private_and_init_does_not_readd_it(temp_home, capsys):
+    # The documented config block, end to end: `~` paths, the work one private.
+    _two_homes(temp_home)
+    data = temp_home / "data"
+    cfgpath = temp_home / "config.json"
+    cfgpath.write_text(json.dumps({
+        "machine": "m", "dataDir": str(data),
+        "decisions": {"source": "none"}, "voice": None,
+        "advanced": {"sources": [{"path": "~/.claude", "private": False},
+                                 {"path": "~/.claude-work", "private": True}],
+                     "private_repos": []}}), encoding="utf-8")
+    assert cli.main(["--config", str(cfgpath)]) == 0
+    assert _indexed_ids(data) == (["personal1"], ["work1"])
+    # a later --init must not add the real folder a second time as personal
+    assert cli.main(["--init", "--config", str(cfgpath)]) == 0
+    raw = json.loads(cfgpath.read_text(encoding="utf-8"))
+    assert raw["advanced"]["sources"] == [{"path": "~/.claude", "private": False},
+                                          {"path": "~/.claude-work", "private": True}]
+    assert cli.main(["--config", str(cfgpath)]) == 0
+    assert _indexed_ids(data) == (["personal1"], ["work1"])
+    synced_text = (data / "synced" / "m" / "index.json").read_text(encoding="utf-8")
+    assert "work1" not in synced_text and "client-app" not in synced_text
+
+
+def test_config_left_by_the_old_init_is_walled_and_scanned_once(temp_home):
+    # What the old --init wrote after the documented block: the real folders as
+    # personal rows first, then the `~` rows, the work one private.
+    personal, work = _two_homes(temp_home)
+    data = temp_home / "data"
+    cfgpath = temp_home / "config.json"
+    cfgpath.write_text(json.dumps({
+        "machine": "m", "dataDir": str(data),
+        "decisions": {"source": "none"}, "voice": None,
+        "advanced": {"sources": [{"path": str(personal), "private": False},
+                                 {"path": str(work), "private": False},
+                                 {"path": "~/.claude", "private": False},
+                                 {"path": "~/.claude-work", "private": True}],
+                     "private_repos": []}}), encoding="utf-8")
+    assert cli.main(["--config", str(cfgpath)]) == 0
+    assert _indexed_ids(data) == (["personal1"], ["work1"])
+    private = json.loads((data / "index.private.local.json").read_text(encoding="utf-8"))["sessions"]
+    assert private[0]["human_tokens"] == 6        # 5 in + 1 out, not counted twice

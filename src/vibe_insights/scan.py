@@ -15,12 +15,19 @@ except ImportError:
 from .records import SessionRecord
 
 
+def _source_dir(path) -> Path:
+    """A configured source path as the directory to scan, with `~` expanded.
+    Configs and the docs write sources as `~/.claude-work`; without this the
+    path is read relative to the current directory and nothing is scanned."""
+    return Path(os.path.expanduser(str(path)))
+
+
 def locate_session_files(source_paths: list) -> dict:
     """Map session_id (top-level transcript stem) -> Path, across sources.
     Subagent transcripts (under a subagents/ dir) are excluded."""
     out: dict = {}
     for hp in source_paths:
-        for f in discover_under(Path(hp)):
+        for f in discover_under(_source_dir(hp)):
             if f.parent.name == "subagents":
                 continue
             out.setdefault(f.stem, f)
@@ -178,7 +185,7 @@ def build_records(sources: list[dict], machine: str, private_repos=()) -> dict:
     for src in sources:
         private = bool(src.get("private", False))
         account = "private" if private else "personal"
-        for f in discover_under(Path(src["path"])):
+        for f in discover_under(_source_dir(src["path"])):
             for ev in iter_raw_events(f):
                 ingest_event(records, ev, account=account, machine=machine,
                              walled=private, default_sid=f.stem)
