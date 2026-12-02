@@ -58,7 +58,10 @@ def test_render_only_embeds_existing_narrative(tmp_path):
 
 def test_run_includes_work_in_report(tmp_path):
     import json
-    # one personal repo session + one employer repo session, both in a work-labeled home
+    # one personal repo session + one employer repo session, both in one
+    # non-private home: private_repos is what splits them. (Before the X5-1b
+    # fix this source was `private: True` and the list un-walled the unlisted
+    # session; a private source now stays private, see test_scan.py.)
     _write_session(tmp_path, ".claude", "p", "personal1",
                    [{"type": "assistant", "sessionId": "personal1", "timestamp": "2026-05-23T12:00:00Z",
                      "cwd": "C:/x/626labs-hub", "message": {"model": "m",
@@ -69,7 +72,7 @@ def test_run_includes_work_in_report(tmp_path):
                      "usage": {"input_tokens": 5, "output_tokens": 1}}}])
     cfg = {"machine": "m", "dataDir": str(tmp_path / "data"),
            "private_repos": ["pricescout-react"],
-           "sources": [{"path": str(tmp_path / ".claude"), "private": True}]}
+           "sources": [{"path": str(tmp_path / ".claude"), "private": False}]}
     result = cli.run(cfg)
     # personal index synced; work index local
     data = tmp_path / "data"
@@ -81,6 +84,33 @@ def test_run_includes_work_in_report(tmp_path):
     md = (data / "reports" / "insights.md").read_text()
     assert "work" in md and "personal" in md
     assert result["counts"] == {"personal": 1, "private": 1}
+
+
+def test_legacy_walled_home_stays_out_of_synced_index_with_work_repos(tmp_path, capsys):
+    # Review X5-1b, in the legacy shape: one walled home, one personal home and
+    # a non-empty work_repos. A walled-home session in a repo that is not on
+    # the list must not reach the synced index.
+    def _one(sid, cwd):
+        return [{"type": "assistant", "sessionId": sid, "timestamp": "2026-05-23T12:00:00Z",
+                 "cwd": cwd, "message": {"model": "m",
+                 "usage": {"input_tokens": 5, "output_tokens": 1}}}]
+    _write_session(tmp_path, ".claude-work", "w", "walled1", _one("walled1", "C:/work/client-app"))
+    _write_session(tmp_path, ".claude-personal", "p", "personal1", _one("personal1", "C:/me/my-hub"))
+    data = tmp_path / "data"
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "machine": "m", "dataDir": str(data),
+        "homes": [{"path": str(tmp_path / ".claude-work"), "account": "work", "walled": True},
+                  {"path": str(tmp_path / ".claude-personal"), "account": "personal", "walled": False}],
+        "work_repos": ["some-other-repo"]}), encoding="utf-8")
+    rc = cli.main(["--config", str(cfg_path)])
+    assert rc == 0
+    synced_text = (data / "synced" / "m" / "index.json").read_text(encoding="utf-8")
+    assert [s["session_id"] for s in json.loads(synced_text)["sessions"]] == ["personal1"]
+    assert "walled1" not in synced_text and "client-app" not in synced_text
+    private = json.loads((data / "index.private.local.json").read_text(encoding="utf-8"))["sessions"]
+    assert [s["session_id"] for s in private] == ["walled1"]
+    assert "Indexed 1 personal + 1 private (local-only) sessions" in capsys.readouterr().out
 
 
 def test_run_attaches_decisions_from_file(tmp_path):
