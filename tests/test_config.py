@@ -2,7 +2,11 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from vibe_insights import config
+
+from tests.spellings import SPELLINGS, respell
 
 
 def _make_home(tmp_path, name, with_projects=True):
@@ -159,3 +163,99 @@ def test_init_config_fresh_when_no_file(tmp_path, monkeypatch):
     p = tmp_path / "config.json"  # does not exist yet
     cfg = config.init_config(p)
     assert cfg["advanced"]["sources"] == [{"path": str(tmp_path / ".claude"), "private": False}]
+
+
+# --- review X5-1: a source is the folder, however its path is typed ---------
+
+def _config_with_work_source(home, stored_path=None, private=False):
+    """Write a config under the temp home with a personal `.claude` source and
+    a `.claude-work` source stored as `stored_path` (default: native path)."""
+    _make_home(home, ".claude")
+    work = _make_home(home, ".claude-work")
+    p = home / "config.json"
+    config.write_config(p, {
+        "machine": "m", "dataDir": str(home / ".vi"),
+        "decisions": {"source": "none"}, "voice": None,
+        "advanced": {"sources": [
+            {"path": str(home / ".claude"), "private": False},
+            {"path": stored_path or str(work), "private": private}],
+            "private_repos": []}})
+    return p, work
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_source_key_is_the_same_for_every_spelling(temp_home, spelling):
+    work = _make_home(temp_home, ".claude-work")
+    assert config.source_key(respell(work, temp_home, spelling)) == config.source_key(str(work))
+    assert config.source_key(str(work)) != config.source_key(str(temp_home / ".claude"))
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_set_private_source_matches_other_spellings(temp_home, spelling):
+    p, work = _config_with_work_source(temp_home)
+    config.set_private(p, source=respell(work, temp_home, spelling))
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    # walled, and the stored path is still the string that was in the file
+    assert raw["advanced"]["sources"] == [
+        {"path": str(temp_home / ".claude"), "private": False},
+        {"path": str(work), "private": True}]
+
+
+def test_set_private_source_matches_a_tilde_path_stored_in_config(temp_home):
+    p, work = _config_with_work_source(temp_home, stored_path="~/.claude-work")
+    config.set_private(p, source=str(work))
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    assert raw["advanced"]["sources"][1] == {"path": "~/.claude-work", "private": True}
+
+
+def test_set_private_source_no_match_raises_and_writes_nothing(temp_home):
+    p, _work = _config_with_work_source(temp_home)
+    before = p.read_bytes()
+    with pytest.raises(config.SourceNotFound) as exc:
+        config.set_private(p, repo="some-repo", source=str(temp_home / ".claude-nope"))
+    assert p.read_bytes() == before          # not even the repo was added
+    assert ".claude-nope" in str(exc.value)
+
+
+def test_set_private_source_no_match_leaves_a_legacy_file_unmigrated(temp_home):
+    p = temp_home / "config.json"
+    p.write_text(json.dumps({
+        "machine": "m", "dataDir": str(temp_home / ".vi"),
+        "homes": [{"path": str(temp_home / ".claude"), "account": "personal", "walled": False}],
+        "work_repos": []}), encoding="utf-8")
+    before = p.read_bytes()
+    with pytest.raises(config.SourceNotFound):
+        config.set_private(p, source=str(temp_home / ".claude-nope"))
+    assert p.read_bytes() == before
+
+
+def test_init_config_does_not_readd_a_tilde_source_as_personal(temp_home):
+    # The documented config block: "~/.claude-work" marked private. A later
+    # --init used to add the real folder again, as personal.
+    p, _work = _config_with_work_source(temp_home, stored_path="~/.claude-work", private=True)
+    cfg = config.init_config(p)
+    assert cfg["advanced"]["sources"] == [
+        {"path": str(temp_home / ".claude"), "private": False},
+        {"path": "~/.claude-work", "private": True}]
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+def test_init_config_does_not_readd_a_respelled_source(temp_home, spelling):
+    stored = respell(temp_home / ".claude-work", temp_home, spelling)
+    p, _work = _config_with_work_source(temp_home, stored_path=stored, private=True)
+    cfg = config.init_config(p)
+    assert cfg["advanced"]["sources"] == [
+        {"path": str(temp_home / ".claude"), "private": False},
+        {"path": stored, "private": True}]
+
+
+def test_one_folder_listed_twice_collapses_and_private_wins(temp_home):
+    # What the old --init left behind: the real folder as personal, then the
+    # same folder under another spelling as private. Row order must not
+    # decide the wall, and the folder must not be scanned twice.
+    work = _make_home(temp_home, ".claude-work")
+    for rows in ([{"path": str(work), "private": False}, {"path": "~/.claude-work", "private": True}],
+                 [{"path": "~/.claude-work", "private": True}, {"path": str(work), "private": False}]):
+        norm = config.normalize_config({"machine": "m", "dataDir": "/d",
+                                        "advanced": {"sources": rows, "private_repos": []}})
+        assert norm["sources"] == [{"path": rows[0]["path"], "private": True}]

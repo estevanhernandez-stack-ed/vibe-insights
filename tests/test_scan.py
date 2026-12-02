@@ -190,3 +190,31 @@ def test_subagent_tokens_fold_into_parent(tmp_path):
     records = scan.build_records(sources, machine="m")
     assert len(records) == 1                       # subagent folds into parent, not a new session
     assert records["sess"].human_tokens == 110     # (80+8) + (20+2)
+
+
+# --- review X5-1: `~` in a configured source path is expanded for scanning ---
+
+def test_tilde_source_path_is_scanned_and_walled(temp_home):
+    # The documented config block. "~/.claude-work" used to be read as a
+    # relative path, so nothing under it was scanned and nothing was walled.
+    _write_session(temp_home, ".claude-work", "projA", "w1",
+                   [_assistant("w1", "2026-05-20T10:00:00Z", 50, 5, "C:/work/A")])
+    _write_session(temp_home, ".claude", "projB", "p1",
+                   [_assistant("p1", "2026-05-21T10:00:00Z", 80, 8, "C:/me/B")])
+    sources = [{"path": "~/.claude", "private": False},
+               {"path": "~/.claude-work", "private": True}]
+    recs = scan.build_records(sources, machine="m")
+    by_id = {r.session_id: r for r in recs.values()}
+    assert sorted(by_id) == ["p1", "w1"]
+    assert by_id["w1"].walled is True and by_id["w1"].account == "private"
+    assert by_id["p1"].walled is False and by_id["p1"].account == "personal"
+    counts = scan.write_indexes(recs, temp_home / "data", "m")
+    assert counts == {"personal": 1, "private": 1}
+    synced_text = (temp_home / "data" / "synced" / "m" / "index.json").read_text(encoding="utf-8")
+    assert "w1" not in synced_text
+
+
+def test_locate_session_files_expands_tilde(temp_home):
+    f = _write_session(temp_home, ".claude-work", "projA", "w1",
+                       [_assistant("w1", "2026-05-20T10:00:00Z", 50, 5, "C:/work/A")])
+    assert scan.locate_session_files(["~/.claude-work"]) == {"w1": f}
